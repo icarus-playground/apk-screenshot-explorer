@@ -91,6 +91,18 @@ class TestPolicy(unittest.TestCase):
         actions, _ = explore.enumerate_actions(explore.parse_hierarchy(xml), W, H)
         self.assertEqual([a.kind for a in actions], ["swipe", "swipe", "tap_xy"])
 
+    def test_parse_foreground_fallbacks(self):
+        self.assertEqual(
+            explore.parse_foreground(
+                "topResumedActivity=ActivityRecord{abc u0 "
+                "dev.icarus.fixture/.MainActivity t131}"),
+            ("dev.icarus.fixture", "dev.icarus.fixture.MainActivity"))
+        self.assertEqual(
+            explore.parse_foreground(
+                "mCurrentFocus=Window{abc u0 com.example.app/com.example.app.Home}"),
+            ("com.example.app", "com.example.app.Home"))
+        self.assertEqual(explore.parse_foreground("nothing here"), ("", ""))
+
     def test_scrollable_action(self):
         xml = hierarchy(node(cls="androidx.recyclerview.widget.RecyclerView",
                              clickable="false", scrollable="true",

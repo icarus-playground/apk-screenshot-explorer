@@ -347,6 +347,29 @@ def adb(*args: str, timeout: int = 60) -> subprocess.CompletedProcess:
                           timeout=timeout)
 
 
+def parse_foreground(dumpsys_text: str) -> tuple[str, str]:
+    """Extract (package, activity) from dumpsys output.
+
+    uiautomator2's current_app() can return an empty package on some
+    images/API levels, so the explorer falls back to parsing
+    `dumpsys activity activities` / `dumpsys window windows` itself.
+    """
+    patterns = [
+        r"topResumedActivity=ActivityRecord\{[^}]*?\s([\w.]+)/([\w.$]+)",
+        r"mResumedActivity: ActivityRecord\{[^}]*?\s([\w.]+)/([\w.$]+)",
+        r"mCurrentFocus=Window\{[^}]*?\s([\w.]+)/([\w.$]+)\}",
+        r"^\s*ACTIVITY ([\w.]+)/([\w.$]+)\s",
+    ]
+    for pattern in patterns:
+        m = re.search(pattern, dumpsys_text, re.MULTILINE)
+        if m:
+            package, activity = m.group(1), m.group(2)
+            if activity.startswith("."):
+                activity = package + activity
+            return package, activity
+    return "", ""
+
+
 class Device:
     def __init__(self) -> None:
         import uiautomator2 as u2  # deferred: unit tests import policy only
@@ -365,9 +388,20 @@ class Device:
     def current(self) -> tuple[str, str]:
         try:
             cur = self.d.current_app()
-            return cur.get("package", ""), cur.get("activity", "")
+            if cur.get("package"):
+                return cur["package"], cur.get("activity", "")
         except Exception:
-            return "", ""
+            pass
+        for args in (("shell", "dumpsys", "activity", "activities"),
+                     ("shell", "dumpsys", "window", "windows")):
+            try:
+                proc = adb(*args, timeout=20)
+                package, activity = parse_foreground(proc.stdout)
+                if package:
+                    return package, activity
+            except Exception:
+                continue
+        return "", ""
 
     def screenshot(self, path: Path) -> bool:
         try:
@@ -469,6 +503,15 @@ class Explorer:
             xml = self.dev.hierarchy()
             nodes = parse_hierarchy(xml)
             package, activity = self.dev.current()
+            if not package and nodes:
+                # Last resort: the dominant package in the hierarchy itself.
+                counts: dict[str, int] = {}
+                for node in nodes:
+                    if node.package and "systemui" not in node.package \
+                            and "inputmethod" not in node.package:
+                        counts[node.package] = counts.get(node.package, 0) + 1
+                if counts:
+                    package = max(counts, key=counts.get)
             fp = fingerprint(nodes, package, activity)
             if fp == last_fp:
                 stable += 1
@@ -656,19 +699,27 @@ class Explorer:
         self.grant_permissions()
         self.launch()
         consecutive_backs = 0
+        consecutive_external = 0
         while self.actions_done < self.max_actions and time.time() < self.deadline:
             state = self.capture()
             if self.handle_dialog(state):
                 continue
             if state.package != self.package:
+                consecutive_external += 1
                 print(f"external foreground {state.package!r}; returning", flush=True)
                 if self.pending_edge:
                     self.pending_edge["external"] = state.package
+                if consecutive_external > 12:
+                    self.findings.append(
+                        f"could not return to {self.package}; "
+                        f"foreground stuck at {state.package!r}")
+                    break
                 self.dev.back()
                 time.sleep(1.0)
                 if self.dev.current()[0] != self.package:
                     self.launch()
                 continue
+            consecutive_external = 0
             actions = self.untried_actions(state)
             if actions:
                 consecutive_backs = 0
