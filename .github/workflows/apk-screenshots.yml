@@ -1,0 +1,179 @@
+name: apk-screenshots
+
+# Gather screenshots from an unknown APK: static recon (manifest, framework,
+# deep links) + heuristic GUI exploration on a KVM emulator.
+#
+# Security posture: this repo is public and APKs are untrusted code.
+# workflow_dispatch only (write access required), read-only token, no
+# secrets anywhere in the job, GitHub-hosted ephemeral runners only.
+# Artifacts and logs of a public repo are public: never run an APK whose
+# screens contain credentials or personal data.
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "HTTPS URL of the APK (leave empty to use apk_path or fixture)"
+        type: string
+        required: false
+      apk_sha256:
+        description: "Expected SHA-256 of the APK (optional but recommended)"
+        type: string
+        required: false
+      apk_path:
+        description: "Path of an APK committed in this repo"
+        type: string
+        required: false
+      use_fixture:
+        description: "Build and explore the built-in fixture app instead"
+        type: boolean
+        default: false
+      api_level:
+        description: "Android API level of the emulator image"
+        type: choice
+        options: ["34", "35", "36"]
+        default: "35"
+      target:
+        description: "System image target (google_apis = GMS + ARM64 translation)"
+        type: choice
+        options: [google_apis, google_apis_playstore, default]
+        default: google_apis
+      max_actions:
+        description: "Exploration action budget"
+        type: string
+        default: "120"
+      max_screenshots:
+        description: "Screenshot budget"
+        type: string
+        default: "60"
+      time_budget_seconds:
+        description: "Exploration wall-clock budget"
+        type: string
+        default: "600"
+      deep_links:
+        description: "Also try manifest deep links as direct entry points"
+        type: boolean
+        default: true
+      exported_activities:
+        description: "Also launch exported activities directly (may crash/redirect)"
+        type: boolean
+        default: false
+      offline:
+        description: "Disable Wi-Fi/data inside the emulator"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apk-screenshots-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch APK and preflight
+        env:
+          APK_URL: ${{ inputs.apk_url }}
+          APK_SHA256: ${{ inputs.apk_sha256 }}
+          APK_PATH: ${{ inputs.apk_path }}
+          USE_FIXTURE: ${{ inputs.use_fixture }}
+          API_LEVEL: ${{ inputs.api_level }}
+        run: |
+          set -euo pipefail
+          mkdir -p out work
+          if [ "$USE_FIXTURE" = "true" ]; then
+            echo "fixture mode: APK is built inside the emulator step"
+            exit 0
+          fi
+          if [ -n "$APK_URL" ]; then
+            case "$APK_URL" in
+              https://*) ;;
+              *) echo "::error::apk_url must be https"; exit 1 ;;
+            esac
+            curl -fL --proto '=https' --tlsv1.2 --max-time 300 \
+              --max-filesize 536870912 -o work/app.apk "$APK_URL"
+          elif [ -n "$APK_PATH" ]; then
+            SRC="$(realpath -m "$APK_PATH")"
+            case "$SRC" in
+              "$GITHUB_WORKSPACE"/*) ;;
+              *) echo "::error::apk_path must be inside the repo"; exit 1 ;;
+            esac
+            cp "$SRC" work/app.apk
+          else
+            echo "::error::provide apk_url, apk_path, or use_fixture"
+            exit 1
+          fi
+          if [ -n "$APK_SHA256" ]; then
+            echo "$APK_SHA256  work/app.apk" | sha256sum -c -
+          fi
+          python3 tools/apk_info.py work/app.apk --out out/apk-info.json
+          API_LEVEL="$API_LEVEL" python3 - <<'PY'
+          import json, os, sys
+          info = json.load(open("out/apk-info.json"))
+          api = int(os.environ["API_LEVEL"])
+          if info.get("min_sdk") and info["min_sdk"] > api:
+              sys.exit(f"::error::APK minSdk {info['min_sdk']} > emulator API {api}; rerun with a higher api_level")
+          compat = info.get("abi_compatibility", {})
+          if compat.get("status") == "unsupported":
+              sys.exit(f"::error::unsupported native ABIs: {compat.get('reason')}")
+          print(f"preflight ok: {info.get('package')} framework={info.get('framework')} "
+                f"abis={info.get('abis')} compat={compat.get('status')}")
+          PY
+
+      - name: Install explorer dependencies
+        run: pip install --quiet -r tools/requirements.txt
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run emulator and explore
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          USE_FIXTURE: ${{ inputs.use_fixture }}
+          MAX_ACTIONS: ${{ inputs.max_actions }}
+          MAX_SCREENSHOTS: ${{ inputs.max_screenshots }}
+          TIME_BUDGET: ${{ inputs.time_budget_seconds }}
+          DEEP_LINKS: ${{ inputs.deep_links }}
+          EXPORTED_ACTIVITIES: ${{ inputs.exported_activities }}
+          OFFLINE: ${{ inputs.offline }}
+        with:
+          api-level: ${{ inputs.api_level }}
+          target: ${{ inputs.target }}
+          arch: x86_64
+          profile: pixel_7_pro
+          cores: 4
+          ram-size: 4096M
+          disk-size: 8192M
+          emulator-boot-timeout: 300
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -camera-front none -no-metrics
+          script: bash scripts/capture.sh work/app.apk out
+
+      - name: Job summary
+        if: always()
+        run: |
+          if [ -f out/summary.md ]; then
+            cat out/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload screenshots and diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: screenshots-${{ github.run_id }}
+          path: out/**
+          if-no-files-found: warn
+          retention-days: 14
+          compression-level: 0
