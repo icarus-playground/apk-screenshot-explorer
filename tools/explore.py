@@ -618,7 +618,13 @@ class Explorer:
                              "label": action.label, "to": None}
         if action.kind == "fill_form":
             for node in action.fields:
-                self.dev.fill(node, classify_field(node))
+                value = classify_field(node)
+                for _attempt in range(2):
+                    self.dev.fill(node, value)
+                    nodes = parse_hierarchy(self.dev.hierarchy())
+                    if any(normalize(n.text) == normalize(value) for n in nodes):
+                        break
+                    print(f"fill retry: {value!r} not present yet", flush=True)
             # Hide the keyboard only if it is actually up; a stray Back
             # would navigate away from the form.
             nodes = parse_hierarchy(self.dev.hierarchy())
