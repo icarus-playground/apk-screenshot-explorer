@@ -91,6 +91,17 @@ class TestPolicy(unittest.TestCase):
         actions, _ = explore.enumerate_actions(explore.parse_hierarchy(xml), W, H)
         self.assertEqual([a.kind for a in actions], ["swipe", "swipe", "tap_xy"])
 
+    def test_fingerprint_ignores_systemui(self):
+        base = node(text="Feed", cls="android.widget.TextView", clickable="false")
+        a = explore.parse_hierarchy(hierarchy(
+            base, node(desc="Wifi signal full.", cls="android.widget.ImageView",
+                       clickable="false", package="com.android.systemui")))
+        b = explore.parse_hierarchy(hierarchy(
+            base, node(desc="Phone three bars.", cls="android.widget.ImageView",
+                       clickable="false", package="com.android.systemui")))
+        self.assertEqual(explore.fingerprint(a, "p", "A"),
+                         explore.fingerprint(b, "p", "A"))
+
     def test_parse_foreground_fallbacks(self):
         self.assertEqual(
             explore.parse_foreground(

@@ -211,6 +211,10 @@ def fingerprint(nodes: list[Node], package: str, activity: str,
     for node in nodes:
         if not node.visible:
             continue
+        # Status-bar / IME nodes change on their own (signal, clock,
+        # clipboard toast) and would mint duplicate states forever.
+        if "systemui" in node.package or "inputmethod" in node.package:
+            continue
         x1, y1, x2, y2 = (v // 40 for v in node.bounds)
         part = (node.resource_id, normalize(node.desc), node.class_name,
                 node.clickable, node.scrollable, x1, y1, x2, y2)
@@ -309,6 +313,9 @@ def enumerate_actions(nodes: list[Node], screen_w: int, screen_h: int
             continue
         if node.width < 24 or node.height < 24:
             continue
+        if not label and screen_w and screen_h \
+                and node.width > 0.8 * screen_w and node.height > 0.5 * screen_h:
+            continue                    # unlabelled root container
         if is_denylisted(label) or is_denylisted(node.resource_id):
             if label and label not in blocked:
                 blocked.append(label)
@@ -450,7 +457,8 @@ class State:
 class Explorer:
     def __init__(self, device: Device, package: str, activity: str | None,
                  out: Path, max_actions: int, max_screenshots: int,
-                 time_budget: int, info: dict) -> None:
+                 time_budget: int, info: dict,
+                 reserve_for_phases: bool = False) -> None:
         self.dev = device
         self.package = package
         self.activity = activity
@@ -458,6 +466,9 @@ class Explorer:
         self.max_actions = max_actions
         self.max_screenshots = max_screenshots
         self.deadline = time.time() + time_budget
+        # Keep the last fifth of the budget for deep-link/exported phases.
+        self.explore_deadline = self.deadline - (0.2 * time_budget
+                                                 if reserve_for_phases else 0)
         self.info = info
         self.shots_dir = out / "screenshots"
         self.xml_dir = out / "hierarchies"
@@ -549,7 +560,8 @@ class Explorer:
                 (self.xml_dir / f"{stem}.xml").write_text(state.xml, encoding="utf-8")
                 self.exact_counts[state.fp] = self.exact_counts.get(state.fp, 0) + 1
                 if is_new:
-                    labels = [n.label() for n in state.nodes if n.own_label()][:20]
+                    labels = [n.label() for n in state.nodes
+                              if n.own_label() and "systemui" not in n.package][:20]
                     self.states[state.fp] = {
                         "activity": state.activity, "package": state.package,
                         "screenshot": f"screenshots/{stem}.png",
@@ -700,7 +712,8 @@ class Explorer:
         self.launch()
         consecutive_backs = 0
         consecutive_external = 0
-        while self.actions_done < self.max_actions and time.time() < self.deadline:
+        while self.actions_done < self.max_actions \
+                and time.time() < self.explore_deadline:
             state = self.capture()
             if self.handle_dialog(state):
                 continue
@@ -816,7 +829,8 @@ class Explorer:
                          f"{' (opaque)' if state['opaque'] else ''} — {labels}")
         if self.blocked_seen:
             lines += ["", "## Denylisted (seen, not tapped)", ""]
-            lines += [f"- {b['label']}" for b in self.blocked_seen]
+            lines += [f"- {label}" for label in
+                      dict.fromkeys(b["label"] for b in self.blocked_seen)]
         if self.findings:
             lines += ["", "## Findings", ""] + [f"- {f}" for f in self.findings]
         (self.out / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -847,7 +861,9 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     explorer = Explorer(Device(), package, info.get("launchable_activity"),
                         args.out, args.max_actions, args.max_screenshots,
-                        args.time_budget, info)
+                        args.time_budget, info,
+                        reserve_for_phases=args.deep_links
+                        or args.exported_activities)
     try:
         explorer.explore()
         if args.deep_links:
